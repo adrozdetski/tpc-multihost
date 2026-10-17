@@ -1,0 +1,7 @@
+{
+  "url": "https://planet.example.com",
+  "player_name": "YourExactInGamePlayerName",
+  "token": "YOUR_INDIVIDUAL_LONG_TOKEN",
+  "world_file": "Standard-1.json",
+  "save_dir": null
+}

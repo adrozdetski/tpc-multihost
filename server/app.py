@@ -14,11 +14,12 @@ from pathlib import Path
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from server.saveformat import player_records
 
 def data_dir():
     return Path(os.environ.get("DATA_DIR", "/data"))
 MAX_BYTES = int(os.environ.get("MAX_SAVE_BYTES", "104857600"))
-app = FastAPI(title="Planet Sync", version="0.1.0")
+app = FastAPI(title="Planet Sync", version="0.1.4")
 
 
 def db_path():
@@ -146,10 +147,10 @@ async def upload(request: Request, authorization: str | None = Header(default=No
             raise HTTPException(413, "Save too large")
     if len(blob) < 10 or b'"host"' not in blob and b'"host":' not in blob:
         raise HTTPException(422, "Unexpected save data (no host field)")
-    # Save uses pipe-separated JSON objects rather than a single JSON document.
-    # Parse every object-like segment and require a player entry to reduce accidental garbage commits.
-    records = [parsed for part in blob.split(b"|") if isinstance((parsed := try_json(part)), dict) and type(parsed.get("host")) is bool]
-    if not records or sum(rec["host"] for rec in records) != 1:
+    # Section separators (@), record separators (|), and bare CR/LF can all
+    # occur between top-level JSON objects in real game saves.
+    records = [obj for _, obj in player_records(blob)]
+    if len(records) < 1 or sum(record["host"] for record in records) != 1:
         raise HTTPException(422, "Expected exactly one hosting player record")
     digest = hashlib.sha256(blob).hexdigest()
     with transaction() as conn:

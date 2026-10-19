@@ -20,6 +20,7 @@ app = typer.Typer(help="The Planet Crafter shared-world launcher")
 CONFIG = Path.home() / ".config" / "planet-sync" / "config.json"
 APPID = "1284190"
 GAME_NAMES = ("planet crafter.exe", "planet crafter.x86_64", "planet crafter")
+# Linux task comm names are limited to 15 bytes (e.g. "Planet Crafter.").
 
 
 def cfg():
@@ -74,50 +75,146 @@ def save_directory(c):
     return p
 
 
+def is_game_process(name: str, exe: str = "", cmdline: list[str] | None = None) -> bool:
+    """Identify the actual game, not Steam/Proton launcher wrappers.
+
+    Linux /proc/<pid>/comm truncates executable names to 15 bytes. psutil's
+    name may therefore be "Planet Crafter." instead of "Planet Crafter.exe".
+    """
+    name = (name or "").casefold()
+    if name in GAME_NAMES or name == "planet crafter." or name.startswith("planet crafter.exe"[:15]):
+        return True
+    for candidate in (exe, (cmdline or [""])[0] if cmdline else ""):
+        basename = candidate.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        if basename in GAME_NAMES:
+            return True
+    return False
+
+
 def running():
-    for proc in psutil.process_iter(["name", "cmdline"]):
+    for proc in psutil.process_iter(["name", "exe", "cmdline"]):
         try:
-            name = (proc.info["name"] or "").lower()
-            if name in GAME_NAMES:
+            if is_game_process(proc.info.get("name"), proc.info.get("exe") or "", proc.info.get("cmdline")):
                 yield proc
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
 
 
-def rewrite_host(blob: bytes, player_name: str):
-    """Rewrite only top-level host bools in complete pipe-separated JSON player records.
-
-    Refuse if the target isn't present exactly once. Retain all non-player records.
-    """
-    segments = blob.split(b"|")
-    parsed = []
-    targets = []
-    players = []
-    for i, raw in enumerate(segments):
-        stripped = raw.strip()
+@app.command("diagnose-processes")
+def diagnose_processes():
+    """Show candidate game processes while Planet Crafter is running."""
+    found = False
+    for proc in psutil.process_iter(["name", "exe", "cmdline"]):
         try:
-            obj = json.loads(stripped)
-        except (ValueError, UnicodeDecodeError):
-            obj = None
-        if isinstance(obj, dict) and type(obj.get("host")) is bool:
-            if not isinstance(obj.get("name"), str):
-                raise RuntimeError("Unrecognized player record without name")
-            players.append((i, obj))
-            if obj["name"].casefold() == player_name.casefold():
-                targets.append(i)
-        parsed.append(obj)
+            info = proc.info
+            haystack = " ".join([info.get("name") or "", info.get("exe") or "", " ".join(info.get("cmdline") or [])]).casefold()
+            if "crafter" in haystack or is_game_process(info.get("name"), info.get("exe") or "", info.get("cmdline")):
+                found = True
+                typer.echo(f"PID={proc.pid} detected={is_game_process(info.get('name'), info.get('exe') or '', info.get('cmdline'))} name={info.get('name')!r} exe={info.get('exe')!r} cmdline={info.get('cmdline')!r}")
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    if not found:
+        typer.echo("No candidate game processes found. Start the game and run this command again.")
+
+
+def _json_objects(blob: bytes):
+    """Yield (start, end, dict) for top-level JSON objects in game save bytes.
+
+    Planet Crafter separates sections with @ and records with |, but some
+    records/sections are separated by bare CR or LF with no pipe. Scan balanced
+    JSON objects instead of assuming a particular separator or newline style.
+    String literals and escaped quotes are respected; all bytes are retained.
+    """
+    depth = 0
+    start = None
+    in_string = False
+    escaped = False
+    for pos, char in enumerate(blob):
+        if depth == 0:
+            if char == 123:  # {
+                start = pos
+                depth = 1
+                in_string = False
+                escaped = False
+            continue
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == 92:  # backslash
+                escaped = True
+            elif char == 34:  # double quote
+                in_string = False
+        elif char == 34:
+            in_string = True
+        elif char == 123:
+            depth += 1
+        elif char == 125:
+            depth -= 1
+            if depth == 0:
+                end = pos + 1
+                try:
+                    obj = json.loads(blob[start:end])
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if isinstance(obj, dict):
+                    yield start, end, obj
+
+
+def player_records(blob: bytes):
+    """Return player record byte spans and objects without rewriting the save."""
+    return [((start, end), obj) for start, end, obj in _json_objects(blob)
+            if type(obj.get("host")) is bool]
+
+
+def rewrite_host(blob: bytes, player_name: str):
+    """Flip player host flags only; all other bytes stay unchanged."""
+    players = player_records(blob)
+    if any(not isinstance(obj.get("name"), str) for _, obj in players):
+        raise RuntimeError("Unrecognized player record without name")
+    targets = [span for span, obj in players if obj["name"].casefold() == player_name.casefold()]
     if len(targets) != 1:
-        raise RuntimeError(f"Expected exactly one player named {player_name!r}, found {len(targets)}. No save modified. Inspect player names in save.")
-    for i, obj in players:
-        expected = i == targets[0]
-        # Replace only the existing boolean host property; leave IDs/other content unchanged.
-        match = list(re.finditer(rb'"host"\s*:\s*(?:true|false)', segments[i]))
-        if len(match) != 1:
-            raise RuntimeError("Unexpected duplicate/missing host property")
-        m = match[0]
-        original = segments[i]
-        segments[i] = original[:m.start()] + b'"host":' + (b"true" if expected else b"false") + original[m.end():]
-    return b"|".join(segments)
+        names = [obj["name"] for _, obj in players]
+        raise RuntimeError(
+            f"Expected exactly one player named {player_name!r}, found {len(targets)}. "
+            f"Parsed player names: {names!r}. No save modified. "
+            "Run 'planet-sync inspect-save' to diagnose the selected file."
+        )
+    patches = []
+    for (start, end), obj in players:
+        expected = (start, end) == targets[0]
+        record = blob[start:end]
+        matches = list(re.finditer(rb'"host"\s*:\s*(?:true|false)(?![A-Za-z])', record))
+        if len(matches) != 1:
+            raise RuntimeError("Unexpected duplicate/missing host property; no save modified")
+        match = matches[0]
+        value = b'true' if expected else b'false'
+        old = record[match.start():match.end()]
+        prefix = old[:old.index(b':') + 1]
+        whitespace = old[old.index(b':') + 1:len(old) - (4 if old.endswith(b'true') else 5)]
+        patches.append((start + match.start(), start + match.end(), prefix + whitespace + value))
+    result = bytearray(blob)
+    for start, end, replacement in reversed(patches):
+        result[start:end] = replacement
+    return bytes(result)
+
+
+@app.command("inspect-save")
+def inspect_save():
+    """Read-only inspection of player names and host flags in configured world."""
+    c = cfg()
+    if not c.get("world_file"):
+        raise typer.BadParameter("Set world_file in config.json")
+    path = save_directory(c) / c["world_file"]
+    if not path.is_file():
+        raise typer.BadParameter(f"Save not found: {path}")
+    blob = path.read_bytes()
+    players = player_records(blob)
+    typer.echo(f"Save: {path}, bytes={len(blob)}, player records={len(players)}")
+    typer.echo(f"Configured player_name: {c['player_name']!r}")
+    for _, player in players:
+        typer.echo(f"Player name={player.get('name')!r} host={player['host']}")
+    if not players:
+        typer.echo("No player records parsed. Save format may differ; do not attempt host switching.")
 
 
 def atomic_save(path, data):
@@ -239,6 +336,50 @@ def play():
                 typer.echo("Host lock released.")
             else:
                 typer.echo("WARNING: Publish not confirmed; lock retained. Keep the local save and contact administrator.", err=True)
+
+
+@app.command("bootstrap-existing")
+def bootstrap_existing():
+    """Publish a locally created first-world save, without launching the game.
+
+    Only works while the server is uninitialized (version zero) and unlocked.
+    Preserves local data on any failure; server uses normal ownership/version checks.
+    """
+    c = cfg()
+    if list(running()):
+        raise typer.BadParameter("Close Planet Crafter before publishing the save")
+    filename = c.get("world_file")
+    if not filename:
+        raise typer.BadParameter("Set world_file in config.json")
+    path = save_directory(c) / filename
+    if not path.is_file():
+        raise typer.BadParameter(f"Save does not exist: {path}")
+    raw = path.read_bytes()
+    rewrite_host(raw, c["player_name"])
+    with api(c) as client:
+        state = request(client, "GET", "/status").json()
+        if state["version"] or state["host"]:
+            raise RuntimeError(f"Server not idle/uninitialized; status: {state}. Never overwrite or steal a session")
+        typer.echo(f"Local file: {path} ({len(raw)} bytes). Server version is 0.")
+        typer.confirm("Publish this existing world as version 1?", abort=True)
+        claim = request(client, "POST", "/claim").json()
+        session = claim["session"]
+        committed = False
+        try:
+            answer = request(client, "POST", "/save", content=raw, headers={
+                "X-Session": session,
+                "X-Base-Version": str(claim["version"]),
+                "X-Filename": path.name,
+                "Content-Type": "application/octet-stream",
+            }).json()
+            committed = True
+            typer.echo(f"Published version {answer['version']} ({answer['sha256'][:12]}...)")
+        finally:
+            if committed:
+                request(client, "POST", "/release", json={"session": session})
+                typer.echo("Host lock released.")
+            else:
+                typer.echo("WARNING: Publish unconfirmed; lock retained. Local file untouched.", err=True)
 
 
 @app.command()

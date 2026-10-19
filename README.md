@@ -1,3 +1,7 @@
+## v0.1.4 server hotfix
+
+The v0.1.3 client could parse saves with `@` section separators and bare carriage returns, but the backend still validated uploads by splitting on `|`. This caused HTTP 422 for valid `Custom-1.json` saves. v0.1.4 updates the backend validator. **Rebuild/redeploy the backend** (`docker compose up -d --build`). The client is unchanged from v0.1.3. Existing save data and the SQLite database are preserved by the mounted data volume. If bootstrap previously returned 422, verify `/status` (version should remain 0); the failed client normally retains the host lock. Confirm the game has exited, back up your local save, wait until the lease is stale, and use `planet-sync recover` before retrying `planet-sync bootstrap-existing`. Never recover while another session is running.
+
 # Planet Sync — The Planet Crafter shared-host coordinator
 
 A self-hosted **single-world, two-or-more-player** save coordinator for Planet Crafter (Steam app `1284190`). It does **not** run a dedicated game server: the player owning the session hosts using Steam's normal multiplayer. Includes automatic launch/exit monitoring for Windows and Linux/Proton.
@@ -57,7 +61,7 @@ Windows usually uses:
 5. **Player B:** join Player A via normal Steam multiplayer at least once **while A is hosting**. This establishes Player B's player record in the save. Player A must save and exit afterward, publishing the updated save. If Player B tries hosting before their player record exists, the client will refuse to switch host.
 6. Once both player records exist, either player can run `planet-sync play` and become host. If the status shows the other person hosting, join through Steam (rather than loading local save as a new host).
 
-**Important:** The implementation recognizes save player records as pipe (`|`) separated JSON objects with a `name` string and `host` boolean. It intentionally refuses unrecognized formats or unidentified players instead of corrupting them. Real saves may differ with game version or mods. If you get a player-name error, inspect a *copy* of the save and adjust the client configuration to match the record.
+**Important:** The implementation recognizes save player records as independent JSON objects separated by `|`, `@`, and carriage returns with a `name` string and `host` boolean. It intentionally refuses unrecognized formats or unidentified players instead of corrupting them. Real saves may differ with game version or mods. If you get a player-name error, inspect a *copy* of the save and adjust the client configuration to match the record.
 
 ## 4. Regular play
 
@@ -104,3 +108,47 @@ Tests cover player-specific host rewriting, mutually exclusive claims, version f
 - SQLite serializes claims within one server instance. Run **exactly one** backend instance (do not scale replicas without redesign).
 - Existing backups are indefinitely retained; monitor free disk space and implement an external backup/retention policy.
 - No formal file-size/rate limits at the reverse proxy layer beyond `MAX_SAVE_BYTES` and proxy configuration. Consider IP allow-list or VPN for a private deployment.
+
+
+## v0.1.1 Linux/Proton detection fix and existing-save recovery
+
+Linux may truncate `Planet Crafter.exe` to `Planet Crafter.` in the kernel process
+name. The launcher now recognizes this and offers `planet-sync diagnose-processes`
+for inspecting running game processes. **Do not publish a save while the game is
+running.**
+
+If the first attempted launch already created `Custom-1.json` but timed out before
+publishing, recover it without starting a new world:
+
+1. Exit the game completely. Back up `Custom-1.json` to a safe folder.
+2. Run `planet-sync status` and confirm `version` is `0`. Ensure neither player is
+   currently hosting and the older client's heartbeat has become stale (usually
+   at least 120 seconds after the failed attempt).
+3. Use `planet-sync recover` with the administrator token, **only after** verifying
+   the prior host has stopped and the save is preserved. The recovery endpoint
+   refuses to unlock a session with a live heartbeat.
+4. Verify your `world_file`, `save_dir`, and `player_name` settings. Run
+   `planet-sync bootstrap-existing` and confirm the prompt. This uploads the
+   existing local save as v1 without launching Steam or modifying the file.
+5. Verify `planet-sync status` reports version 1, an empty host, and the expected
+   filename. Run `planet-sync play` for future sessions.
+
+If the host-player name does not exist in the game's player records, the bootstrap
+command will refuse the upload rather than guessing. **Do not delete your save.**
+
+## v0.1.2 — Save parsing compatibility
+
+The game save is **not** one JSON document: it contains JSON objects separated by `|` and sections delimited by `@`, often with CRLF line endings. The previous `rewrite_host()` stripped whitespace but not the `@` marker, causing valid player records to be silently skipped and leading to `Expected exactly one player ... found 0`. This version tolerates section markers and UTF-8 BOMs, keeping all other save bytes unchanged. It also reports parsed names if a match fails.
+
+For troubleshooting, close the game, ensure `world_file` and `save_dir` point to the correct existing world, and run `planet-sync inspect-save`. This reads the local file without editing or uploading it, and prints the player names/host flags (do not share other details from the file publicly). If it still reports 0 player records, the real save format may have changed; **do not manually edit or publish** until the format is identified.
+
+To update the installed client from the project root: `uv tool install --force .`. The server does not require an update for this fix. If a previous failed session left the backend locked, first verify the game is closed and preserve your local save, then use the documented administrator recovery command before `bootstrap-existing`.
+
+### v0.1.3 parsing fix
+
+Real saves may use **bare carriage returns (`\r`)** separating JSON objects,
+including player records which do not end with a pipe. Earlier parser versions
+returned `player records=0`. v0.1.3 locates complete JSON objects using a
+balanced-braces scanner and preserves original bytes when changing host flags.
+Run `planet-sync inspect-save` before `bootstrap-existing`. The included fixture
+is a small sample world save for a regression test; do not use it as a new world.

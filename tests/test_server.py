@@ -57,3 +57,26 @@ def test_validation(api):
     assert api.post('/save', headers=h, content=SAMPLE).status_code == 400
     h['X-Filename'] = 'Standard-1.json'
     assert api.post('/save', headers=h, content=b'hello world').status_code == 422
+
+
+def test_initial_upload_with_cr_at_delimiters(api):
+    # Real-world layout: sections separated by @ and bare carriage returns.
+    sample = (b'\xef\xbb\xbf\r{"world":1}\r@\r'
+              b'{"name":"alice","id":42,"host":true}\r@\r'
+              b'{"item":"iron"}|\r@')
+    claim = api.post('/claim', headers=auth(P1)).json()
+    h = {**auth(P1), 'X-Session': claim['session'],
+         'X-Base-Version': '0', 'X-Filename': 'Custom-1.json'}
+    result = api.post('/save', headers=h, content=sample)
+    assert result.status_code == 200, result.text
+    assert api.get('/save', headers=auth(P1)).content == sample
+
+def test_reject_two_host_records_cr_delimiters(api):
+    sample = (b'{"name":"alice","host":true}\r@\r'
+              b'{"name":"bob","host":true}\r@')
+    claim = api.post('/claim', headers=auth(P1)).json()
+    h = {**auth(P1), 'X-Session': claim['session'],
+         'X-Base-Version': '0', 'X-Filename': 'Custom-1.json'}
+    result = api.post('/save', headers=h, content=sample)
+    assert result.status_code == 422
+    assert api.get('/status', headers=auth(P1)).json()['version'] == 0

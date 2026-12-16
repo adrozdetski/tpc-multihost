@@ -1,6 +1,6 @@
 [project]
 name = "planet-sync"
-version = "0.2.1"
+version = "0.3.0"
 description = "Self-hosted save coordination for The Planet Crafter"
 requires-python = ">=3.11"
 dependencies = ["fastapi>=0.168,<1", "starlette>=1.10,<2", "uvicorn>=0.57,<1", "httpx>=0.29,<1", "psutil>=7.2,<8", "typer>=0.29,<1"]

@@ -176,3 +176,26 @@ def test_removed_migrated_world_stays_removed(api, server_env):
     assert api.delete("/worlds/default", headers=auth(ADMIN)).status_code == 200
     assert api.get("/worlds", headers=auth(P1)).json() == []
     assert (server_env / "versions" / "00000003.json").is_file()
+
+
+def test_rollback_keeps_history(api, server_env):
+    world = create(api).json()
+    url = f"/worlds/{world['id']}"
+    changed = SAMPLE.replace(b"123", b"456")
+    session = claim(api, world).json()["session"]
+    assert api.post(f"{url}/save", headers=session_headers(P1, session, 1), content=changed).status_code == 200
+
+    def rollback(version, current, token=ADMIN):
+        return api.post(f"{url}/rollback", headers=auth(token), json={"version": version, "current": current}).status_code
+
+    assert rollback(1, 2) == 409  # locked
+    api.post(f"{url}/release", headers=auth(P1), json={"session": session})
+    assert rollback(1, 2, P1) == 401
+    assert rollback(1, 1) == 409  # decided on outdated information
+    assert [rollback(v, 2) for v in (2, 0, -1)] == [400, 400, 400]
+    assert rollback(1, 2) == 200
+    assert api.get(f"{url}/save", headers=auth(P1)).content == SAMPLE
+    assert api.get("/worlds", headers=auth(P1)).json()[0]["sha256"] == hashlib.sha256(SAMPLE).hexdigest()
+    assert [v["version"] for v in api.get(f"{url}/versions", headers=auth(P1)).json()] == [3, 2, 1]
+    assert (server_env / "worlds" / world["id"] / "versions" / "00000002.json").read_bytes() == changed
+    assert api.get(f"{url}/versions").status_code == 401

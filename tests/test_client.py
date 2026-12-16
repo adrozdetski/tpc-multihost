@@ -9,9 +9,10 @@ from server.app import app
 from tests.conftest import ADMIN, P1, P2
 
 
-def save(display, host, *guests):
+def save(display, host, *guests, seed=None):
+    seed = seed or sum(display.encode())
     records = [f'{{"name":"{host}","host":true}}'] + [f'{{"name":"{g}","host":false}}' for g in guests]
-    return ("|\r".join(records) + f'\r@\r{{"saveDisplayName":"{display}"}}\r@').encode()
+    return ("|\r".join(records) + f'\r@\r{{"saveDisplayName":"{display}","worldSeed":{seed}}}\r@').encode()
 
 
 class PC:
@@ -41,6 +42,7 @@ class PC:
             self.session()
         self.monkeypatch.setattr(cli, "CONFIG", self.config)
         self.monkeypatch.setattr(cli, "LOCAL_FILES", self.config.with_name("local-files.json"))
+        self.monkeypatch.setattr(cli, "SESSIONS", self.config.with_name("sessions.json"))
         self.monkeypatch.setattr(cli, "launch", launch)
         return CliRunner().invoke(cli.app, args, input=input)
 
@@ -211,7 +213,7 @@ def test_newer_autosave_is_kept(solo, saved_after_autosave):
 
     def session():
         solo.save_in_game(path)
-        autosave.write_bytes(save("Solo", "alice") + b"later")
+        autosave.write_bytes(save("Other", "alice"))
         now = path.stat().st_mtime
         cli.os.utime(autosave, (now + (-0.001 if saved_after_autosave else 5),) * 2)
     solo.session = session
@@ -311,7 +313,205 @@ def test_conflict_after_retry_is_not_mistaken_for_success(solo, api):
 def test_autosave_copy_failure_does_not_block_publishing(solo, api, monkeypatch):
     def fail(*_args):
         raise PermissionError("locked")
-    monkeypatch.setattr(cli, "keep_newer_autosave", fail)
+    monkeypatch.setattr(cli, "offer_autosave", fail)
     r = solo.run("play")
-    assert r.exit_code == 0 and "Could not copy" in r.output
+    assert r.exit_code == 0 and "Could not use" in r.output
     assert worlds(api)[0]["version"] == 2
+
+
+def crash():
+    raise RuntimeError("crashed")
+
+
+def interrupted(pc, monkeypatch, session=None):
+    """Host, then lose the launcher while the game is running. Progress is saved by default."""
+    if session:
+        pc.session = session
+    with monkeypatch.context() as m:
+        m.setattr(cli, "wait_game", crash)
+        r = pc.run("play")
+    assert "planet-sync resume" in r.output
+
+
+def unlock(api):
+    api.post(f"/worlds/{worlds(api)[0]['id']}/recover", headers={"Authorization": f"Bearer {ADMIN}"})
+
+
+@pytest.fixture
+def stale(monkeypatch):
+    monkeypatch.setattr("server.app.STALE_SECONDS", -1)
+
+
+def state(api):
+    [world] = worlds(api)
+    return world["version"], world["host"]
+
+
+def download(api):
+    return api.get(f"/worlds/{worlds(api)[0]['id']}/save", headers={"Authorization": f"Bearer {P1}"}).content
+
+
+@pytest.mark.parametrize("command", ["resume", "play"])
+def test_resume_publishes_and_releases(solo, api, monkeypatch, command):
+    interrupted(solo, monkeypatch)
+    assert state(api) == (1, "alice")
+    assert "unfinished session" in solo.run("status").output
+    launches = solo.launches
+    r = solo.run(command)
+    assert r.exit_code == 0, r.output
+    assert state(api) == (2, None) and solo.launches == launches
+    assert download(api) == (solo.saves / "Custom-1.json").read_bytes()
+    assert "No unfinished session" in solo.run("resume").output
+    assert solo.run("play").exit_code == 0  # in sync again: no question
+
+
+def test_resume_when_only_the_release_was_lost(solo, api, monkeypatch):
+    with monkeypatch.context() as m:
+        flaky(m, "/release", 99, False)
+        assert solo.run("play").exit_code == 1
+    assert state(api) == (2, "alice")
+    assert solo.run("resume").exit_code == 0
+    assert state(api) == (2, None)
+
+
+def test_resume_after_admin_unlock(solo, api, monkeypatch, stale):
+    interrupted(solo, monkeypatch)
+    unlock(api)
+    assert state(api) == (1, None)
+    assert solo.run("resume").exit_code == 0
+    assert state(api) == (2, None)
+
+
+def test_resume_never_overwrites_newer_versions(pcs, api, monkeypatch, stale):
+    alice, bob = pcs
+    (alice.saves / "Custom-1.json").write_bytes(save("Shared", "alice", "bob"))
+    alice.run("add", "Custom-1.json", "--name", "Shared", input="y\n")
+    interrupted(alice, monkeypatch)
+    progress = (alice.saves / "Custom-1.json").read_bytes()
+    unlock(api)
+    during = []
+    bob.session = lambda: (bob.save_in_game(), during.append(state(api)))
+    assert bob.run("play").exit_code == 0
+    theirs = download(api)
+    assert "moved on" in str(alice.run("resume").exception)
+    assert state(api) == (2, None) and download(api) == theirs
+    assert (alice.saves / "Custom-1.json").read_bytes() == progress
+    assert progress in [p.read_bytes() for p in backups(alice, "Custom-1")]
+
+
+def test_resume_waits_while_someone_else_hosts(pcs, api, monkeypatch, stale):
+    alice, bob = pcs
+    (alice.saves / "Custom-1.json").write_bytes(save("Shared", "alice", "bob"))
+    alice.run("add", "Custom-1.json", "--name", "Shared", input="y\n")
+    interrupted(alice, monkeypatch)
+    unlock(api)
+    interrupted(bob, monkeypatch)
+    assert "hosted by bob" in str(alice.run("resume").exception)
+    assert state(api) == (1, "bob")
+    assert cli.unfinished_sessions()
+
+
+def test_resume_discard(solo, api, monkeypatch):
+    interrupted(solo, monkeypatch)
+    progress = (solo.saves / "Custom-1.json").read_bytes()
+    assert solo.run("resume", "--discard", input="y\n").exit_code == 0
+    assert state(api) == (1, None)
+    assert progress in [p.read_bytes() for p in backups(solo, "Custom-1")]
+
+
+def test_resume_before_install_never_publishes_the_old_file(solo, api):
+    """A crash before the shared save was installed leaves an unrelated file in its place."""
+    [world] = worlds(api)
+    session = api.post(f"/worlds/{world['id']}/claim", headers={"Authorization": f"Bearer {P1}"}).json()["session"]
+    solo.save_in_game()
+    cli.record_session(world["id"], {"session": session, "base": 1, "file": "Custom-1.json", "installed": None, "process": [0, 0]})
+    assert solo.run("resume").exit_code == 0
+    assert state(api) == (1, None)
+
+
+def test_resume_refuses_while_launcher_is_running(solo, api, monkeypatch):
+    interrupted(solo, monkeypatch)
+    [(world_id, pending)] = cli.unfinished_sessions().items()
+    parent = cli.psutil.Process(cli.os.getppid())
+    cli.record_session(world_id, {**pending, "process": [parent.pid, parent.create_time()]})
+    assert "still running" in str(solo.run("resume").exception)
+    assert state(api) == (1, "alice")
+
+
+def test_resume_forgets_removed_world(solo, api, monkeypatch, stale):
+    interrupted(solo, monkeypatch)
+    unlock(api)
+    api.delete(f"/worlds/{worlds(api)[0]['id']}", headers={"Authorization": f"Bearer {ADMIN}"})
+    assert "no longer on the server" in solo.run("resume").output
+    assert cli.unfinished_sessions() == {}
+
+
+def autosaves(pc, blob, then=lambda: None, age=5):
+    """A session in which the game autosaves blob, age seconds after the world's last save."""
+    def session():
+        then()
+        path = pc.saves / "Backup.json"
+        path.write_bytes(blob)
+        now = (pc.saves / "Custom-1.json").stat().st_mtime + age
+        cli.os.utime(path, (now, now))
+    return session
+
+
+@pytest.mark.parametrize("answer, version", [("y\n", 2), ("n\n", 1), ("", 1)])
+def test_autosave_recovery_is_offered(solo, api, answer, version):
+    blob = save("Solo", "alice") + b'{"auto":1}\r@'
+    solo.session = autosaves(solo, blob)
+    r = solo.run("play", input=answer)
+    assert r.exit_code == 0 and "Publish the autosave" in r.output, r.output
+    assert state(api) == (version, None)
+    assert (download(api) == blob) == (version == 2)
+    assert [p.read_bytes() for p in backups(solo, "Backup")] == [blob]
+
+
+def test_autosave_rescues_truncated_save(solo, api, monkeypatch):
+    path = solo.saves / "Custom-1.json"
+    blob = save("Solo", "alice") + b'{"auto":1}\r@'
+    # The cut-off save is the newer file here.
+    interrupted(solo, monkeypatch, autosaves(solo, blob, lambda: path.write_bytes(b'{"cut')))
+    later = path.stat().st_mtime + 10
+    cli.os.utime(path, (later, later))
+    r = solo.run("resume", input="n\n")
+    assert "itself is unusable" in r.output and "incomplete" in str(r.exception)
+    assert state(api) == (1, "alice")
+    assert solo.run("resume", input="y\n").exit_code == 0
+    assert download(api) == blob == path.read_bytes() and state(api) == (2, None)
+
+
+@pytest.mark.parametrize("blob", [
+    save("Solo", "alice", seed=999),  # same name, different world
+    save("Solo", "bob", "alice"),  # autosaved by another host
+    save("Solo", "alice")[:-1],  # incomplete
+])
+def test_doubtful_autosave_is_not_offered(solo, api, blob):
+    solo.session = autosaves(solo, blob)
+    r = solo.run("play", input="y\n")
+    assert r.exit_code == 0 and "Publish the autosave" not in r.output
+    assert state(api) == (1, None)
+    assert [p.read_bytes() for p in backups(solo, "Backup")] == [blob]
+
+
+def test_autosave_is_ambiguous_if_a_copy_of_the_world_was_played(solo, api):
+    blob = save("Solo", "alice")
+    copy = solo.saves / "Custom-9.json"
+    solo.session = autosaves(solo, blob, lambda: copy.write_bytes(blob))
+    assert "Publish the autosave" not in solo.run("play", input="y\n").output
+    assert state(api) == (1, None)
+
+
+def test_rollback(solo, api):
+    original = download(api)
+    solo.run("play")
+    newest = download(api)
+    assert "admin" in str(solo.run("rollback").exception)
+    solo.configure(admin_token=ADMIN)
+    assert "no older version" in str(solo.run("rollback", "--to", "2").exception)
+    r = solo.run("rollback", input="1\ny\n")
+    assert r.exit_code == 0, r.output
+    assert state(api) == (3, None) and download(api) == original != newest
+    assert solo.run("play").exit_code == 0
+    assert state(api) == (4, None)

@@ -58,9 +58,18 @@ def is_complete(blob: bytes):
     return blob.rstrip().endswith(b"@")
 
 
-def display_name(blob: bytes):
-    """Return the world name shown in the game's menu, or None."""
+def _world_settings(blob: bytes):
     for _, _, obj in _json_objects(blob):
         if isinstance(obj.get("saveDisplayName"), str):
-            return obj["saveDisplayName"]
-    return None
+            return obj
+    return {}
+
+
+def display_name(blob: bytes):
+    """Return the world name shown in the game's menu, or None."""
+    return _world_settings(blob).get("saveDisplayName")
+
+
+def world_seed(blob: bytes):
+    """Return the random seed that stays with a world for life, or None."""
+    return _world_settings(blob).get("worldSeed") or None

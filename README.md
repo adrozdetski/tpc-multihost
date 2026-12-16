@@ -97,23 +97,42 @@ planet-sync status            # list the worlds and their hosts
 - When the chosen world is already hosted, the client reports who hosts. Join them manually using the normal Steam UI.
 - After the host saves and exits, the launcher uploads the save (with expected version + session fencing) then releases the lock.
 - Save on exit is **not automatic in the game**. Use the in-game save button before quitting. If you forget, the client says so, releases the lock, and leaves the shared world as it was.
-- `Backup.json` appears to be the game's own autosave: one file, overwritten by whichever world is being played. It cannot be shared. If it is newer than your last save when you quit, the client keeps a copy in `planet-sync-backups`.
+- `Backup.json` appears to be the game's own autosave: one file, overwritten by whichever world is being played. It cannot be shared. If it is newer than your last save when you quit, the client offers to publish it instead (see section 5) and keeps a copy in `planet-sync-backups`.
 - If a world's local file changed since it was last synced (a failed publish, or playing outside this launcher), the client asks before replacing it.
 - Uploads are retried for about a minute and a half if the server cannot be reached.
-- If something fails before the game starts, the lock is released. If launch detection or upload fails, the lock stays held. Server marks stale after two minutes without heartbeat but will **never automatically reassign it**.
+- If something fails before the game starts, the lock is released. If launch detection or upload fails, the lock stays held until you run `planet-sync resume`. Server marks stale after two minutes without heartbeat but will **never automatically reassign it**.
 
 ## 5. Recovery and backup
 
 All committed versions are immutable, numbered `00000001.json`, `00000002.json`, etc. They are stored under `data/worlds/<world id>/versions/`, or `data/versions/` for a world that was upgraded from 0.1.x. Old versions are intentionally **never deleted**. Local file replacements are copied to `<save_dir>/planet-sync-backups/` first.
 
-If the host crashes, has networking problems, or the launcher is interrupted:
+### After a crash or failed upload
 
-1. Check that no game instance on either PC is still using the world.
-2. If the previous host's local world is newer than the server version, **do not run the next host's launcher yet**. Copy that file to safety and decide whether to preserve/publish it manually. Server-side recovery alone cannot recover unsynced progress.
-3. After the lock becomes stale (heartbeat older than 120 seconds), an administrator may unlock it using `planet-sync recover` and choosing the world, with `admin_token` configured for that administrator only.
-4. A restored server-side backup must include a matching SQLite database and version files. Do not manually replace only the newest version file: hashes and version metadata must remain consistent.
+If the game, PC, network or launcher failed while you were hosting, close the game and run this **on the same PC**:
 
-`recover` only unlocks the lease; it does not upload a local save. If upload failed but the game save is intact, prefer to resolve networking and retry publication (a future enhancement is a dedicated `resume` command). **A failed publishing session requires administrator-guided intervention before resuming; no automatic unsafe overwrite is provided.** To keep unsynced progress as a separate world, copy the save to an unused filename in the save folder and share that with `planet-sync add`.
+```bash
+planet-sync resume
+```
+
+It publishes what you saved during that session and releases the lock. If you had not saved, it just releases the lock. `planet-sync play` does the same when you choose a world with an unfinished session. Sessions are recorded in `sessions.json` next to `config.json`.
+
+- **Autosave:** if the game's autosave (`Backup.json`) is newer than your last save, or your save was cut off by the crash, the client offers to publish the autosave instead. It only does so if the autosave was written during that session and has the same world seed. The default answer is no, and both files are copied to `planet-sync-backups` first.
+- **An administrator already unlocked the world:** `resume` still works if nobody has published since. If someone has, your progress is never published over theirs; the client explains how to add it as a separate world.
+- **Giving up the session:** `planet-sync resume --discard` backs up the local save and releases the lock without publishing.
+
+### If the host can't resume
+
+Use this when the host's PC is unavailable, or for sessions started with a client older than 0.3:
+
+1. Check that the previous host's game is closed. Ask them to keep their local save: it may be newer than the server's.
+2. Once the lock is stale (no heartbeat for 120 seconds), an administrator with `admin_token` in `config.json` runs `planet-sync recover` and chooses the world. This only unlocks it.
+3. If the host can come back soon, let them run `planet-sync resume` before anyone else hosts the world.
+
+### Going back to an older version
+
+An administrator can run `planet-sync rollback`, choose a world and pick an older version. That version is published again as the newest one, so nothing is lost and a rollback can itself be rolled back. A world that is being hosted can't be rolled back.
+
+When restoring a server-side backup, restore the SQLite database and version files together. Do not replace a version file by hand: the recorded hash must match.
 
 ## 6. Tests
 
@@ -122,14 +141,14 @@ uv sync --extra test
 uv run pytest -q
 ```
 
-Tests cover player-specific host rewriting, mutually exclusive claims, version fencing, checksums, authentication, rejection of invalid uploads, migration from 0.1.x, and choosing, adding and hosting worlds. They don't simulate real game execution or Steam Cloud behavior.
+Tests cover player-specific host rewriting, mutually exclusive claims, version fencing, checksums, authentication, rejection of invalid uploads, migration from 0.1.x, choosing, adding and hosting worlds, and recovering from crashes and lost connections. They don't simulate real game execution or Steam Cloud behavior.
 
 ## Known limitations / roadmap
 
 - No native Steam invite orchestration or automatic guest joining; use Steam friend invites manually.
 - Windows and Linux process detection depends on the game's executable name. Confirm the process name on both PCs. After the game exits, the launcher waits for the save to stop changing and checks that it is complete.
 - Player identity matches saved `name`, not Steam ID. This is intentional until tested against real sample saves; duplicate names fail closed.
-- No automatic crash recovery, detached session recovery, or in-game host handoff.
+- No in-game host handoff. Crash recovery needs the host to run `planet-sync resume`.
 - Worlds cannot yet be renamed, and there is no command to restore a removed world.
 - Tokens are configured through environment variables; treat them as secrets.
 - SQLite serializes claims within one server instance. Run **exactly one** backend instance (do not scale replicas without redesign).

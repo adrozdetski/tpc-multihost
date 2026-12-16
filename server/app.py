@@ -33,7 +33,7 @@ async def lifespan(_app):
 
 
 # API docs are disabled: they would publish the schema without authentication.
-app = FastAPI(title="Planet Sync", version="0.2.1", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Planet Sync", version="0.3.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def data_dir():
@@ -197,6 +197,11 @@ class SessionRequest(BaseModel):
     session: str
 
 
+class RollbackRequest(BaseModel):
+    version: int
+    current: int
+
+
 @app.get("/health")
 def health():
     return {"ok": True}
@@ -321,6 +326,45 @@ def remove(world_id: str, authorization: str | None = Header(default=None)):
         # World names cannot contain a newline, so this key never blocks a new world.
         conn.execute("UPDATE worlds SET removed=?, name_key=? WHERE id=?", (time.time(), f"removed\n{world_id}", world_id))
     return {"ok": True, "versions": str(versions_dir(world_id).relative_to(data_dir()))}
+
+
+@app.get("/worlds/{world_id}/versions")
+def list_versions(world_id: str, authorization: str | None = Header(default=None)):
+    """Versions still on disk, newest first."""
+    player(authorization)
+    with transaction() as conn:
+        current = find(conn, world_id)["version"]
+    result = []
+    for version in range(current, 0, -1):
+        try:
+            info = version_path(world_id, version).stat()
+        except FileNotFoundError:
+            continue
+        result.append({"version": version, "saved": info.st_mtime, "size": info.st_size})
+    return result
+
+
+@app.post("/worlds/{world_id}/rollback")
+def rollback(world_id: str, body: RollbackRequest, authorization: str | None = Header(default=None)):
+    """Publish an old version again as the newest one. No version is changed or deleted."""
+    admin(authorization)
+    with transaction() as conn:
+        row = find(conn, world_id)
+        if row["host"]:
+            raise HTTPException(409, f"World is locked by {row['host']}; rollback denied")
+        if body.current != row["version"]:
+            raise HTTPException(409, f"World changed meanwhile: it is now at version {row['version']}")
+        if not 1 <= body.version < row["version"]:
+            raise HTTPException(400, "Not an older version of this world")
+        try:
+            blob = version_path(world_id, body.version).read_bytes()
+        except FileNotFoundError:
+            raise HTTPException(404, "That version is no longer on the server") from None
+        check_save(blob)
+        write_version(world_id, row["version"] + 1, blob)
+        conn.execute("UPDATE worlds SET version=?, sha256=?, updated=? WHERE id=?",
+                     (row["version"] + 1, hashlib.sha256(blob).hexdigest(), time.time(), world_id))
+        return describe(find(conn, world_id))
 
 
 @app.api_route("/status", methods=["GET"])

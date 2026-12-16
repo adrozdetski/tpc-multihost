@@ -1,5 +1,7 @@
-"""Lossless Planet Crafter JSON object scanning for save validation."""
+"""Lossless Planet Crafter JSON object scanning, shared by the server and client."""
 import json
+
+FILENAME_PATTERN = r"[a-zA-Z0-9_-]{1,80}\.json"
 
 
 def _json_objects(blob: bytes):
@@ -51,3 +53,9 @@ def player_records(blob: bytes):
             if type(obj.get("host")) is bool]
 
 
+def display_name(blob: bytes):
+    """Return the world name shown in the game's menu, or None."""
+    for _, _, obj in _json_objects(blob):
+        if isinstance(obj.get("saveDisplayName"), str):
+            return obj["saveDisplayName"]
+    return None

@@ -2,6 +2,13 @@ services:
   planet-sync:
     build: .
     restart: unless-stopped
+    # Set APP_UID/APP_GID in .env to run unprivileged; see "Deploy server" in README.md.
+    user: "${APP_UID:-0}:${APP_GID:-0}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
     env_file: .env
     volumes:
       - ./data:/data

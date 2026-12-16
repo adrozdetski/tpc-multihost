@@ -1,24 +1,32 @@
 import hashlib
-import json
+import sqlite3
+import time
+
 import pytest
 from fastapi.testclient import TestClient
-from server.app import app
-from client.cli import rewrite_host
 
-P1 = "a" * 32
-P2 = "b" * 32
+from client.cli import rewrite_host
+from server.app import app
+from tests.conftest import ADMIN, P1, P2
+
 SAMPLE = b'{"id":1,"name":"alice","host":true}|{"id":2,"name":"bob","host":false}|{"other":123}'
 
-@pytest.fixture
-def api(tmp_path, monkeypatch):
-    monkeypatch.setenv("DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("PLAYER_TOKENS_JSON", json.dumps({"alice": P1, "bob": P2}))
-    monkeypatch.setenv("ADMIN_TOKEN", "z" * 32)
-    with TestClient(app) as c:
-        yield c
 
 def auth(token):
     return {"Authorization": f"Bearer {token}"}
+
+
+def create(api, name="Mars", filename="Standard-1.json", content=SAMPLE):
+    return api.post("/worlds", headers=auth(P1), params={"name": name, "filename": filename}, content=content)
+
+
+def claim(api, world, token=P1):
+    return api.post(f"/worlds/{world['id']}/claim", headers=auth(token))
+
+
+def session_headers(token, session, base):
+    return {**auth(token), "X-Session": session, "X-Base-Version": str(base)}
+
 
 def test_host_switch():
     switched = rewrite_host(SAMPLE, "bob")
@@ -28,55 +36,143 @@ def test_host_switch():
     with pytest.raises(RuntimeError):
         rewrite_host(SAMPLE, "unknown")
 
-def test_initial_upload_lock_version_and_transfer(api):
-    a, b = auth(P1), auth(P2)
-    assert api.get('/status').status_code == 401
-    claim = api.post('/claim', headers=a).json()
-    assert api.post('/claim', headers=b).status_code == 409
-    headers = {**a, 'X-Session': claim['session'], 'X-Base-Version': '0', 'X-Filename': 'Standard-1.json'}
-    r = api.post('/save', headers=headers, content=SAMPLE)
-    assert r.status_code == 200, r.text
-    assert r.json()['version'] == 1
-    assert api.post('/save', headers=headers, content=SAMPLE).status_code == 409
-    d = api.get('/save', headers=b)
+
+def test_lock_version_and_transfer(api):
+    world = create(api).json()
+    url = f"/worlds/{world['id']}"
+    assert (world["version"], world["host"]) == (1, None)
+    first = claim(api, world).json()
+    assert claim(api, world, P2).status_code == 409
+    headers = session_headers(P1, first["session"], 1)
+    assert api.post(f"{url}/save", headers=headers, content=SAMPLE).json()["version"] == 2
+    assert api.post(f"{url}/save", headers=headers, content=SAMPLE).status_code == 409
+    d = api.get(f"{url}/save", headers=auth(P2))
     assert d.content == SAMPLE
-    assert d.headers['x-save-sha256'] == hashlib.sha256(SAMPLE).hexdigest()
-    assert api.post('/release', headers=b, json={'session': claim['session']}).status_code == 409
-    assert api.post('/release', headers=a, json={'session': claim['session']}).status_code == 200
-    second = api.post('/claim', headers=b).json()
-    assert second['version'] == 1
-    upgraded = rewrite_host(d.content, 'bob')
-    hdr = {**b, 'X-Session': second['session'], 'X-Base-Version': '1', 'X-Filename': 'Standard-1.json'}
-    assert api.post('/save', headers=hdr, content=upgraded).json()['version'] == 2
-    assert api.get('/status', headers=a).json()['host'] == 'bob'
-
-def test_validation(api):
-    a = auth(P1)
-    claim = api.post('/claim', headers=a).json()
-    h = {**a, 'X-Session': claim['session'], 'X-Base-Version': '0', 'X-Filename': '../bad.json'}
-    assert api.post('/save', headers=h, content=SAMPLE).status_code == 400
-    h['X-Filename'] = 'Standard-1.json'
-    assert api.post('/save', headers=h, content=b'hello world').status_code == 422
+    assert d.headers["x-save-sha256"] == hashlib.sha256(SAMPLE).hexdigest()
+    body = {"session": first["session"]}
+    assert api.post(f"{url}/release", headers=auth(P2), json=body).status_code == 409
+    assert api.post(f"{url}/release", headers=auth(P1), json=body).status_code == 200
+    second = claim(api, world, P2).json()
+    upgraded = rewrite_host(d.content, "bob")
+    assert api.post(f"{url}/save", headers=session_headers(P2, second["session"], 2), content=upgraded).json()["version"] == 3
+    assert api.get("/worlds", headers=auth(P1)).json()[0]["host"] == "bob"
 
 
-def test_initial_upload_with_cr_at_delimiters(api):
-    # Real-world layout: sections separated by @ and bare carriage returns.
+def test_worlds_are_independent(api):
+    mars, venus = create(api, "Mars").json(), create(api, "Venus").json()
+    a, b = claim(api, mars, P1).json(), claim(api, venus, P2).json()
+    # A session for one world is worthless for another.
+    crossed = session_headers(P1, a["session"], 1)
+    assert api.post(f"/worlds/{venus['id']}/save", headers=crossed, content=SAMPLE).status_code == 409
+    changed = SAMPLE.replace(b"123", b"456")
+    assert api.post(f"/worlds/{venus['id']}/save", headers=session_headers(P2, b["session"], 1), content=changed).status_code == 200
+    assert api.get(f"/worlds/{mars['id']}/save", headers=auth(P1)).content == SAMPLE
+    assert [(w["name"], w["version"], w["host"]) for w in api.get("/worlds", headers=auth(P1)).json()] == [
+        ("Mars", 1, "alice"), ("Venus", 2, "bob")]
+
+
+def test_create_validation(api):
+    assert create(api, filename="../bad.json").status_code == 400
+    assert create(api, name="  ").status_code == 400
+    assert create(api, name="evil\x1b[2J").status_code == 400
+    assert create(api, content=b"hello world").status_code == 422
+    two_hosts = b'{"name":"alice","host":true}\r@\r{"name":"bob","host":true}\r@'
+    assert create(api, content=two_hosts).status_code == 422
+    assert api.get("/worlds", headers=auth(P1)).json() == []
+    assert create(api, name="Mars").status_code == 201
+    assert create(api, name="mars").status_code == 409
+
+
+def test_unknown_world(api):
+    for path in ("nope", "..%2f..", "default"):
+        assert api.get(f"/worlds/{path}/save", headers=auth(P1)).status_code == 404
+
+
+def test_cr_at_delimiters_roundtrip(api):
     sample = (b'\xef\xbb\xbf\r{"world":1}\r@\r'
               b'{"name":"alice","id":42,"host":true}\r@\r'
               b'{"item":"iron"}|\r@')
-    claim = api.post('/claim', headers=auth(P1)).json()
-    h = {**auth(P1), 'X-Session': claim['session'],
-         'X-Base-Version': '0', 'X-Filename': 'Custom-1.json'}
-    result = api.post('/save', headers=h, content=sample)
-    assert result.status_code == 200, result.text
-    assert api.get('/save', headers=auth(P1)).content == sample
+    world = create(api, content=sample).json()
+    assert api.get(f"/worlds/{world['id']}/save", headers=auth(P1)).content == sample
 
-def test_reject_two_host_records_cr_delimiters(api):
-    sample = (b'{"name":"alice","host":true}\r@\r'
-              b'{"name":"bob","host":true}\r@')
-    claim = api.post('/claim', headers=auth(P1)).json()
-    h = {**auth(P1), 'X-Session': claim['session'],
-         'X-Base-Version': '0', 'X-Filename': 'Custom-1.json'}
-    result = api.post('/save', headers=h, content=sample)
-    assert result.status_code == 422
-    assert api.get('/status', headers=auth(P1)).json()['version'] == 0
+
+def test_auth(api):
+    assert api.get("/worlds").status_code == 401
+    assert api.get("/worlds", headers={"Authorization": b"Bearer \xe9\xe9"}).status_code == 401
+    assert api.post("/worlds", params={"name": "x", "filename": "x.json"}, content=SAMPLE).status_code == 401
+    assert api.get("/openapi.json").status_code == 404
+    assert api.get("/docs").status_code == 404
+
+
+def test_placeholder_tokens_refused(server_env, monkeypatch):
+    monkeypatch.setenv("PLAYER_TOKENS_JSON", '{"alice":"replace-with-long-random-token-one"}')
+    with pytest.raises(RuntimeError), TestClient(app):
+        pass
+
+
+def test_recover_only_when_stale(api, server_env):
+    world = create(api).json()
+    claim(api, world)
+    url = f"/worlds/{world['id']}/recover"
+    assert api.post(url, headers=auth(P1)).status_code == 401
+    assert api.post(url, headers=auth(ADMIN)).status_code == 409
+    with sqlite3.connect(server_env / "state.sqlite3") as db:
+        db.execute("UPDATE worlds SET heartbeat=?", (time.time() - 300,))
+    assert api.post(url, headers=auth(ADMIN)).status_code == 200
+    assert claim(api, world, P2).status_code == 200
+
+
+def legacy_database(data, version, blob):
+    with sqlite3.connect(data / "state.sqlite3") as db:
+        db.execute("CREATE TABLE world (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL DEFAULT 0, filename TEXT, sha256 TEXT, host TEXT, session TEXT, heartbeat REAL, started REAL)")
+        db.execute("INSERT INTO world (id, version, filename, sha256) VALUES (1,?,?,?)",
+                   (version, "Custom-1.json" if version else None, hashlib.sha256(blob).hexdigest()))
+    if version:
+        (data / "versions").mkdir()
+        (data / "versions" / f"{version:08d}.json").write_bytes(blob)
+
+
+def test_migrates_single_world_server(api, server_env):
+    blob = SAMPLE + b'@{"saveDisplayName":"ToxicityTest"}'
+    legacy_database(server_env, 7, blob)
+    [world] = api.get("/worlds", headers=auth(P1)).json()
+    assert (world["id"], world["name"], world["version"], world["filename"]) == ("default", "ToxicityTest", 7, "Custom-1.json")
+    assert api.get("/worlds/default/save", headers=auth(P1)).content == blob
+    session = claim(api, world).json()["session"]
+    assert api.post("/worlds/default/save", headers=session_headers(P1, session, 7), content=SAMPLE).json()["version"] == 8
+    assert (server_env / "versions" / "00000007.json").read_bytes() == blob
+    assert len(api.get("/worlds", headers=auth(P1)).json()) == 1
+
+
+def test_migrates_uninitialized_server(api, server_env):
+    legacy_database(server_env, 0, b"")
+    assert api.get("/worlds", headers=auth(P1)).json() == []
+
+
+def test_old_client_told_to_update(api):
+    r = api.get("/status", headers=auth(P1))
+    assert r.status_code == 426 and "Update your client" in r.text
+
+
+def test_remove_is_admin_only_and_keeps_versions(api, server_env):
+    world, other = create(api, "Mars").json(), create(api, "Venus").json()
+    url = f"/worlds/{world['id']}"
+    assert api.delete(url, headers=auth(P1)).status_code == 401
+    session = claim(api, world).json()["session"]
+    assert api.delete(url, headers=auth(ADMIN)).status_code == 409
+    api.post(f"{url}/release", headers=auth(P1), json={"session": session})
+    r = api.delete(url, headers=auth(ADMIN))
+    assert r.status_code == 200
+    assert (server_env / r.json()["versions"] / "00000001.json").read_bytes() == SAMPLE
+    assert [w["id"] for w in api.get("/worlds", headers=auth(P1)).json()] == [other["id"]]
+    assert claim(api, world).status_code == 404
+    assert api.get(f"{url}/save", headers=auth(P1)).status_code == 404
+    assert api.delete(url, headers=auth(ADMIN)).status_code == 404
+    assert create(api, "Mars").status_code == 201  # the name is free again
+
+
+def test_removed_migrated_world_stays_removed(api, server_env):
+    legacy_database(server_env, 3, SAMPLE)
+    assert api.delete("/worlds/default", headers=auth(ADMIN)).status_code == 200
+    assert api.get("/worlds", headers=auth(P1)).json() == []
+    assert (server_env / "versions" / "00000003.json").is_file()

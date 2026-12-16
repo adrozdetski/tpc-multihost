@@ -96,7 +96,10 @@ planet-sync status            # list the worlds and their hosts
 - Each world has its own lock, so different players can host different worlds at the same time.
 - When the chosen world is already hosted, the client reports who hosts. Join them manually using the normal Steam UI.
 - After the host saves and exits, the launcher uploads the save (with expected version + session fencing) then releases the lock.
-- Save on exit is **not automatic in the game**. Use the in-game save button before quitting.
+- Save on exit is **not automatic in the game**. Use the in-game save button before quitting. If you forget, the client says so, releases the lock, and leaves the shared world as it was.
+- `Backup.json` appears to be the game's own autosave: one file, overwritten by whichever world is being played. It cannot be shared. If it is newer than your last save when you quit, the client keeps a copy in `planet-sync-backups`.
+- If a world's local file changed since it was last synced (a failed publish, or playing outside this launcher), the client asks before replacing it.
+- Uploads are retried for about a minute and a half if the server cannot be reached.
 - If something fails before the game starts, the lock is released. If launch detection or upload fails, the lock stays held. Server marks stale after two minutes without heartbeat but will **never automatically reassign it**.
 
 ## 5. Recovery and backup
@@ -124,9 +127,9 @@ Tests cover player-specific host rewriting, mutually exclusive claims, version f
 ## Known limitations / roadmap
 
 - No native Steam invite orchestration or automatic guest joining; use Steam friend invites manually.
-- Windows and Linux process detection depends on the game's executable name. Confirm the process name on both PCs. Game could terminate before save flush; launcher waits three seconds after process exit.
+- Windows and Linux process detection depends on the game's executable name. Confirm the process name on both PCs. After the game exits, the launcher waits for the save to stop changing and checks that it is complete.
 - Player identity matches saved `name`, not Steam ID. This is intentional until tested against real sample saves; duplicate names fail closed.
-- No automatic crash recovery, upload retry, detached session recovery, or in-game host handoff.
+- No automatic crash recovery, detached session recovery, or in-game host handoff.
 - Worlds cannot yet be renamed, and there is no command to restore a removed world.
 - Tokens are configured through environment variables; treat them as secrets.
 - SQLite serializes claims within one server instance. Run **exactly one** backend instance (do not scale replicas without redesign).

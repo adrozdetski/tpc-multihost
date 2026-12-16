@@ -15,7 +15,7 @@ import httpx
 import psutil
 import typer
 
-from server.saveformat import FILENAME_PATTERN, display_name, player_records
+from server.saveformat import FILENAME_PATTERN, display_name, is_complete, player_records
 
 # Never print local variables in tracebacks: they include the player's token.
 app = typer.Typer(help="The Planet Crafter shared-world launcher", pretty_exceptions_show_locals=False)
@@ -25,6 +25,10 @@ LOCAL_FILES = CONFIG.with_name("local-files.json")
 # The server's ID for a world migrated from the old single-world version.
 LEGACY_ID = "default"
 APPID = "1284190"
+# The game's rolling autosave, overwritten by whichever world is being played.
+AUTOSAVE = "Backup.json"
+SETTLE_SECONDS = 3
+RETRY_DELAYS = (2, 5, 10, 20, 30, 30)
 GAME_NAMES = ("planet crafter.exe", "planet crafter.x86_64", "planet crafter")
 # Linux task comm names are limited to 15 bytes (e.g. "Planet Crafter.").
 
@@ -52,6 +56,46 @@ def request(client, method, endpoint, **kw):
     if r.status_code >= 400:
         raise RuntimeError(f"{method} {endpoint}: HTTP {r.status_code}: {r.text[:500]}")
     return r
+
+
+def request_with_retry(client, method, endpoint, **kw):
+    """Retry connection failures and gateway errors. Returns (response, whether it was retried).
+
+    A failed attempt may still have reached the server, so after a retry the
+    caller must interpret a 409 itself; it is returned instead of raised.
+    """
+    for attempt, delay in enumerate((*RETRY_DELAYS, None)):
+        try:
+            r = client.request(method, endpoint, **kw)
+            problem = f"HTTP {r.status_code}" if r.status_code in (502, 503, 504) else None
+        except httpx.TransportError as exc:
+            problem = str(exc) or type(exc).__name__
+        if problem is None:
+            if r.status_code >= 400 and not (attempt and r.status_code == 409):
+                raise RuntimeError(f"{method} {endpoint}: HTTP {r.status_code}: {r.text[:500]}")
+            return r, attempt > 0
+        if delay is None:
+            raise RuntimeError(f"{method} {endpoint} failed after {attempt + 1} attempts: {problem}")
+        typer.echo(f"Server not reachable ({problem}); retrying in {delay} seconds...", err=True)
+        time.sleep(delay)
+
+
+def publish(client, world_id, session, base, blob):
+    """Upload the next version and return its number."""
+    endpoint = f"/worlds/{world_id}/save"
+    r, _ = request_with_retry(client, "POST", endpoint, content=blob, headers={"X-Session": session, "X-Base-Version": str(base), "Content-Type": "application/octet-stream"})
+    if r.status_code == 409:
+        # Perhaps an earlier attempt was stored and only its reply was lost.
+        current = next((w for w in request(client, "GET", "/worlds").json() if w["id"] == world_id), {})
+        if current.get("version") != base + 1 or current.get("sha256") != hashlib.sha256(blob).hexdigest():
+            raise RuntimeError(f"POST {endpoint}: HTTP 409: {r.text[:500]}")
+    return base + 1
+
+
+def release(client, world_id, session):
+    # A 409 after a retry means that we no longer hold the lock, which is the goal.
+    request_with_retry(client, "POST", f"/worlds/{world_id}/release", json={"session": session})
+    typer.echo("Host lock released.")
 
 
 def game_paths():
@@ -198,26 +242,37 @@ def printable(text):
     return "".join(ch for ch in text if ch.isprintable())
 
 
+def known_files():
+    """{world ID: {"file": filename, "sha256": digest when last in sync, or None}}"""
+    known = json.loads(LOCAL_FILES.read_text(encoding="utf-8")) if LOCAL_FILES.exists() else {}
+    # 0.2.0 stored only the filename.
+    return {k: {"file": v, "sha256": None} if isinstance(v, str) else v for k, v in known.items()}
+
+
 def local_files(c, worlds):
     """Map world ID -> local filename, for worlds still present on the server."""
-    known = json.loads(LOCAL_FILES.read_text(encoding="utf-8")) if LOCAL_FILES.exists() else {}
+    known = {k: v["file"] for k, v in known_files().items()}
     for w in worlds:
         # Before 0.2 the one shared world was always stored under the server's filename.
         if w["id"] == LEGACY_ID and c.get("world_file") == w["filename"]:
             known.setdefault(LEGACY_ID, w["filename"])
-    return {w["id"]: known[w["id"]] for w in worlds if w["id"] in known}
+    return {w["id"]: known[w["id"]] for w in worlds if w["id"] in known and not is_autosave(known[w["id"]])}
 
 
-def remember_local_file(world_id, filename):
-    known = json.loads(LOCAL_FILES.read_text(encoding="utf-8")) if LOCAL_FILES.exists() else {}
-    if known.get(world_id) != filename:
-        known[world_id] = filename
-        atomic_save(LOCAL_FILES, json.dumps(known, indent=2).encode())
+def remember_local_file(world_id, filename, blob):
+    """Record where a world is stored here, and the content that the server also has."""
+    known = known_files()
+    known[world_id] = {"file": filename, "sha256": hashlib.sha256(blob).hexdigest()}
+    atomic_save(LOCAL_FILES, json.dumps(known, indent=2).encode())
+
+
+def is_autosave(filename):
+    return filename.casefold() == AUTOSAVE.casefold()
 
 
 def free_filename(directory, wanted, taken):
     """Return wanted, or the next free '<stem>-<n>.json', so no unrelated save is overwritten."""
-    taken = {name.casefold() for name in taken} | {p.name.casefold() for p in directory.iterdir()}
+    taken = {name.casefold() for name in (*taken, AUTOSAVE)} | {p.name.casefold() for p in directory.iterdir()}
     match = re.fullmatch(r"(.+)-(\d+)", Path(wanted).stem)
     stem, number = (match[1], int(match[2])) if match else (Path(wanted).stem, 1)
     candidate = wanted
@@ -249,15 +304,15 @@ def choose(prompt, count, extra=()):
         typer.echo("Not one of the listed choices.")
 
 
-def choose_local_save(directory, file=None, shared=None):
-    """Resolve a save by filename, or list the save folder and ask. shared: {filename: world name}."""
-    shared = {k.casefold(): v for k, v in (shared or {}).items()}
+def choose_local_save(directory, file=None, blocked=None):
+    """Resolve a save by filename, or list the save folder and ask. blocked: {filename: why it cannot be chosen}."""
+    blocked = {k.casefold(): v for k, v in (blocked or {}).items()}
     if file:
         path = directory / file
         if path.parent != directory or not path.is_file():
             raise RuntimeError(f"No save named {file!r} in {directory}")
-        if path.name.casefold() in shared:
-            raise RuntimeError(f"{path.name} is already shared as {shared[path.name.casefold()]!r}")
+        if path.name.casefold() in blocked:
+            raise RuntimeError(f"Cannot use {path.name}: {blocked[path.name.casefold()]}")
         return path
     saves = []
     typer.echo(f"Local saves in {directory}:")
@@ -267,8 +322,8 @@ def choose_local_save(directory, file=None, shared=None):
         if not players:
             continue  # not a game save
         label = f"{path.name:<20} {printable(display_name(blob) or '?'):<24} {local_time(path.stat().st_mtime)}  players: {', '.join(players)}"
-        if path.name.casefold() in shared:
-            typer.echo(f"   -  {label}  [already shared as {shared[path.name.casefold()]!r}]")
+        if path.name.casefold() in blocked:
+            typer.echo(f"   -  {label}  [{blocked[path.name.casefold()]}]")
         else:
             saves.append(path)
             typer.echo(f"  {len(saves):>2}) {label}")
@@ -327,10 +382,51 @@ def wait_game():
             typer.echo("Game detected. Monitoring until exit...")
             while list(running()):
                 time.sleep(3)
-            time.sleep(3)
             return
         time.sleep(2)
     raise RuntimeError("Could not detect game process; session remains locked for manual recovery")
+
+
+def settled_save(path, check_complete):
+    """Read the save once it has stopped changing and, if asked, is complete."""
+    previous = None
+    for _ in range(10):
+        try:
+            blob = path.read_bytes()
+        except OSError:  # missing, or still locked by the game on Windows
+            blob = None
+        if blob is not None and blob == previous and (is_complete(blob) or not check_complete):
+            return blob
+        previous = blob
+        time.sleep(SETTLE_SECONDS)
+    if previous is None:
+        raise RuntimeError(f"Save not found or unreadable: {path}. Did you explicitly save in the game?")
+    raise RuntimeError(f"{path} is still changing or incomplete; not publishing it")
+
+
+def keep_newer_autosave(path, started):
+    """Copy the game's autosave if it was written this session, after the world's last save."""
+    autosave = path.with_name(AUTOSAVE)
+    if not autosave.is_file():
+        return
+    written = autosave.stat().st_mtime
+    if written < started or written <= path.stat().st_mtime:
+        return
+    name = printable(display_name(autosave.read_bytes()) or "?")
+    typer.echo(f"WARNING: The game autosaved {name!r} at {local_time(written)}, after your last save of {path.name}. That later progress is not shared; a copy is kept:", err=True)
+    backup(autosave)
+
+
+def confirm_replacing_unsynced(world, path):
+    """Ask before hosting replaces a local save that changed since it was last in sync."""
+    synced = known_files().get(world["id"], {}).get("sha256")
+    if not synced or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() == synced:
+        return
+    typer.echo(
+        f"WARNING: {path.name} changed on this PC ({local_time(path.stat().st_mtime)}) since it was last synced, so it may contain progress "
+        f"that the server does not have. Hosting replaces it with version {world['version']} from the server, saved {local_time(world['updated'])}. "
+        "Your copy would be moved to planet-sync-backups.", err=True)
+    typer.confirm("Replace it?", abort=True)
 
 
 def heartbeat_loop(c, endpoint, session, stop):
@@ -402,6 +498,7 @@ def host_world(c, client, world, worlds):
         typer.echo(f"{printable(world['name'])} is hosted by {world['host']}. Join them via Steam; no local save was touched.")
         return
     path = local_path(c, directory, world, worlds)
+    confirm_replacing_unsynced(world, path)
     endpoint = f"/worlds/{world['id']}"
     claim = request(client, "POST", f"{endpoint}/claim").json()
     session = claim["session"]
@@ -420,30 +517,38 @@ def host_world(c, client, world, worlds):
         patched = rewrite_host(raw, c["player_name"])
         backup(path)
         atomic_save(path, patched)
-        remember_local_file(world["id"], path.name)
+        remember_local_file(world["id"], path.name, patched)
         typer.echo(f"Installed {printable(world['name'])} v{base}: {path}")
         typer.echo(f"In the game, load the save stored as {path.stem!r} (world name {printable(display_name(patched) or '?')!r}).")
         safe_to_release = False
+        started = time.time()
         try:
             launch(c)
         except OSError:
             safe_to_release = True
             raise
         wait_game()
-        if not path.is_file():
-            raise RuntimeError(f"Save not found: {path}. Did you explicitly save in the game?")
-        raw = path.read_bytes()
+        # If the game itself no longer ends saves as expected, don't hold that against new ones.
+        raw = settled_save(path, check_complete=is_complete(patched))
+        try:
+            keep_newer_autosave(path, started)
+        except OSError as exc:  # a missed extra copy must not stop the real save from being published
+            typer.echo(f"WARNING: Could not copy the game's autosave: {exc}", err=True)
+        if raw == patched:
+            typer.echo(f"WARNING: {path.name} was not saved during this session, so there is nothing to publish. The shared world stays at version {base}.", err=True)
+            safe_to_release = True
+            return
         # Validate local host identity before publishing, without changing original.
         rewrite_host(raw, c["player_name"])
-        answer = request(client, "POST", f"{endpoint}/save", content=raw, headers={"X-Session": session, "X-Base-Version": str(base), "Content-Type": "application/octet-stream"}).json()
-        typer.echo(f"Published version {answer['version']} ({answer['sha256'][:12]}...)")
+        version = publish(client, world["id"], session, base, raw)
         safe_to_release = True
+        typer.echo(f"Published version {version}.")
+        remember_local_file(world["id"], path.name, raw)
     finally:
         stop.set()
         thread.join(timeout=4)
         if safe_to_release:
-            request(client, "POST", f"{endpoint}/release", json={"session": session})
-            typer.echo("Host lock released.")
+            release(client, world["id"], session)
         else:
             typer.echo("WARNING: Publish not confirmed; lock retained. Keep the local save and contact administrator.", err=True)
 
@@ -462,10 +567,13 @@ def add(
 def add_world(c, client, worlds, file=None, name=None):
     require_game_closed()
     names = {w["id"]: w["name"] for w in worlds}
-    shared = {filename: printable(names[world_id]) for world_id, filename in local_files(c, worlds).items()}
-    path = choose_local_save(save_directory(c), file, shared)
+    blocked = {filename: f"already shared as {printable(names[world_id])!r}" for world_id, filename in local_files(c, worlds).items()}
+    blocked[AUTOSAVE] = "the game's autosave, which it overwrites with any world"
+    path = choose_local_save(save_directory(c), file, blocked)
     raw = path.read_bytes()
     rewrite_host(raw, c["player_name"])  # only checks that this player is in the save
+    if not is_complete(raw):
+        typer.confirm(f"{path.name} does not end like a complete save. Continue anyway?", abort=True)
     if name is None:
         name = typer.prompt("World name", default=printable(display_name(raw) or path.stem))
     typer.confirm(f"Upload {path.name} ({len(raw)} bytes) as {name!r} for all players?", abort=True)
@@ -474,7 +582,7 @@ def add_world(c, client, worlds, file=None, name=None):
     if not re.fullmatch(FILENAME_PATTERN, filename):
         filename = (re.sub(r"[^a-zA-Z0-9_-]+", "-", path.stem)[:80].strip("-") or "World") + ".json"
     world = request(client, "POST", "/worlds", content=raw, params={"name": name, "filename": filename}, headers={"Content-Type": "application/octet-stream"}).json()
-    remember_local_file(world["id"], path.name)
+    remember_local_file(world["id"], path.name, raw)
     typer.echo(f"Added {printable(world['name'])} as version 1. The local file was not changed.")
 
 

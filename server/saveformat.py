@@ -53,6 +53,11 @@ def player_records(blob: bytes):
             if type(obj.get("host")) is bool]
 
 
+def is_complete(blob: bytes):
+    """Whether the file ends the way the game ends every save; false if the write was cut off."""
+    return blob.rstrip().endswith(b"@")
+
+
 def display_name(blob: bytes):
     """Return the world name shown in the game's menu, or None."""
     for _, _, obj in _json_objects(blob):

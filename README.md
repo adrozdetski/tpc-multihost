@@ -8,14 +8,15 @@ A self-hosted save coordinator for two or more players and any number of shared 
 
 ```bash
 cp .env.example .env
-python -c 'import secrets; print("\n".join(secrets.token_urlsafe(32) for _ in range(3)))'
-# Replace example tokens in .env with three different values.
+# Set PUBLIC_URL in .env to the server's HTTPS address, so invites print a complete link.
+# Optional: set ADMIN_TOKEN, to run admin commands from your own PC as well:
+python -c 'import secrets; print(secrets.token_urlsafe(32))'
 docker compose up -d --build
 docker compose ps
 curl http://127.0.0.1:8765/health
 ```
 
-Put an HTTPS reverse proxy (Nginx in your case) in front of `127.0.0.1:8765`. **Keep the port localhost-only**, restrict admin credentials and protect your `.env`. The server refuses to start with the example tokens. Set a request body size of at least 100 MiB (e.g. `client_max_body_size 110m;` in Nginx) and raise proxy read timeout as needed. Terminate TLS at Nginx; do not publish the backend port to the Internet. Host status and saves require an individual player's bearer token. SQLite and immutable save versions live in `./data`, readable only by the container's user (use `sudo` when copying it). Back up that directory regularly while taking a consistent SQLite snapshot or with the container stopped.
+Put an HTTPS reverse proxy (Nginx in your case) in front of `127.0.0.1:8765`. **Keep the port localhost-only**, restrict admin credentials and protect your `.env`. Set a request body size of at least 100 MiB (e.g. `client_max_body_size 110m;` in Nginx) and raise proxy read timeout as needed. Terminate TLS at Nginx; do not publish the backend port to the Internet. Everything except `/health` and joining requires a player's token. The server stores only hashes of tokens and invite codes. Rate-limit `/join` at the proxy as well, e.g. with Nginx `limit_req`. SQLite and immutable save versions live in `./data`, readable only by the container's user (use `sudo` when copying it). Back up that directory regularly while taking a consistent SQLite snapshot or with the container stopped.
 
 By default the container runs as root with a read-only filesystem. To run it unprivileged, stop it, give your user the data directory, and set the IDs in `.env`:
 
@@ -25,6 +26,43 @@ sudo chown -R "$(id -u):$(id -g)" data
 printf 'APP_UID=%s\nAPP_GID=%s\n' "$(id -u)" "$(id -g)" >> .env
 docker compose up -d
 ```
+
+### Players and invites
+
+Players join with a one-time invite instead of tokens in `.env`:
+
+```bash
+docker compose exec planet-sync planet-admin invite
+```
+
+This prints a line like `planet-sync join https://tpc.example.com/join/ABCDE-FGHJK`. Send it to the player; it works once, for 24 hours (`--hours` changes that, up to a week). Running it sets up their PC: the client reads their Steam name and Steam ID from Steam, asks them to confirm their in-game name, and saves the token it receives. Nobody copies tokens by hand.
+
+- **A second PC** for an existing player: `planet-admin invite --player NAME`.
+- **List players and devices:** `planet-admin players`.
+- **Lock someone out:** `planet-admin revoke NAME` signs them out on every device. Their name and history stay; a new invite for them lets them back in.
+
+A mistyped name or a name that's taken doesn't use up the invite.
+
+### Server-side administration
+
+`planet-admin` runs inside the container and works directly on the server's data, so it needs no admin token: access to the server is the credential.
+
+```bash
+docker compose exec planet-sync planet-admin --help
+docker compose exec planet-sync planet-admin worlds          # with who added them and where they are stored
+docker compose exec planet-sync planet-admin recover "Main base"
+docker compose exec planet-sync planet-admin rollback "Main base" --to 12
+docker compose exec planet-sync planet-admin remove "Main base"
+```
+
+The same actions are available from a PC with `admin_token` in its `config.json`: `planet-sync invite`, `players`, `revoke`, `recover`, `rollback` and `remove`.
+
+### Upgrading to 0.4
+
+1. Make sure nobody is hosting, then stop the server and back up its data: `docker compose down && sudo cp -a data data-backup`.
+2. Update the code and run `docker compose up -d --build`. On first start the players in `PLAYER_TOKENS_JSON` are imported with their existing tokens, so clients keep working. After that the variable is ignored; delete it from `.env`.
+3. Update each client with `uv tool install --force .`. Clients from 0.2 and 0.3 keep working with a 0.4 server.
+4. Optional: add `"steam_id"` to each `config.json`, or set the PC up again with an invite for that player. The client then recognizes the player in saves by Steam ID, so a change of Steam name doesn't matter.
 
 ### Upgrading from 0.1.x
 
@@ -39,20 +77,22 @@ Do not go back to 0.1.x on the same data directory after publishing with 0.2; re
 
 ## 2. Install client (every PC)
 
-Python 3.11+ required, with `uv` recommended:
+Install with [`uv`](https://docs.astral.sh/uv/) (it provides Python 3.11+ itself), then join with the invite link from your administrator:
 
 ```bash
 # From the project directory on each gaming PC:
 uv tool install .
-# Alternatively, create a venv: uv sync && uv run planet-sync ...
+planet-sync join https://tpc.example.com/join/ABCDE-FGHJK
 ```
 
-Copy `config.example.json` to the file shown below and edit **individually on each machine**:
+Update later with `uv tool install --force .` from an updated project directory.
+
+`join` writes the configuration file, readable only by you because it holds your token:
 
 - Windows: `%USERPROFILE%\.config\planet-sync\config.json`
 - Linux: `~/.config/planet-sync/config.json`
 
-Set `url` (HTTPS), `token` (the specific player's token), and **`player_name` exactly as it appears in the save's player record**. The display name is case-insensitive in matching. Each player has their own config. On Linux the client makes this file readable only by you, because it holds your token. Use `planet-sync paths` on Linux to look for Proton save locations; set `save_dir` if there is ambiguity. Some games installed via Steam Flatpak or custom Proton prefixes need an explicit save directory.
+It contains `url`, `token`, `steam_id` and **`player_name`, which must be your name as it appears in the save's player record** (case doesn't matter). Steam ID matching takes precedence when `steam_id` is set; the name is the fallback. To set it up by hand instead, start from `config.example.json`. Add `admin_token` only on the administrator's PC. Use `planet-sync paths` on Linux to look for Proton save locations; set `save_dir` if there is ambiguity. Some games installed via Steam Flatpak or custom Proton prefixes need an explicit save directory.
 
 Linux auto-discovery looks through Steam library locations in `steamapps/libraryfolders.vdf`, along with common default locations. The expected subpath is:
 
@@ -147,10 +187,10 @@ Tests cover player-specific host rewriting, mutually exclusive claims, version f
 
 - No native Steam invite orchestration or automatic guest joining; use Steam friend invites manually.
 - Windows and Linux process detection depends on the game's executable name. Confirm the process name on both PCs. After the game exits, the launcher waits for the save to stop changing and checks that it is complete.
-- Player identity matches saved `name`, not Steam ID. This is intentional until tested against real sample saves; duplicate names fail closed.
+- Steam IDs come from the player's PC and are not verified with Steam; the invite is what grants access. Duplicate matches fail closed.
 - No in-game host handoff. Crash recovery needs the host to run `planet-sync resume`.
 - Worlds cannot yet be renamed, and there is no command to restore a removed world.
-- Tokens are configured through environment variables; treat them as secrets.
+- Tokens in `config.json` are secrets: anyone with one can act as that player until it is revoked.
 - SQLite serializes claims within one server instance. Run **exactly one** backend instance (do not scale replicas without redesign).
 - Existing backups are indefinitely retained; monitor free disk space and implement an external backup/retention policy.
 - No formal file-size/rate limits at the reverse proxy layer beyond `MAX_SAVE_BYTES` and proxy configuration. Consider IP allow-list or VPN for a private deployment.

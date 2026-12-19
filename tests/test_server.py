@@ -132,9 +132,22 @@ def legacy_database(data, version, blob):
         (data / "versions" / f"{version:08d}.json").write_bytes(blob)
 
 
-def test_migrates_single_world_server(api, server_env):
+@pytest.fixture
+def upgraded(server_env):
+    """Start the server on data that an older version left behind."""
+    def start(version, blob):
+        legacy_database(server_env, version, blob)
+        return TestClient(app)
+    return start
+
+
+def test_migrates_single_world_server(upgraded, server_env):
     blob = SAMPLE + b'@{"saveDisplayName":"ToxicityTest"}'
-    legacy_database(server_env, 7, blob)
+    with upgraded(7, blob) as api:
+        migrated_world_works(api, server_env, blob)
+
+
+def migrated_world_works(api, server_env, blob):
     [world] = api.get("/worlds", headers=auth(P1)).json()
     assert (world["id"], world["name"], world["version"], world["filename"]) == ("default", "ToxicityTest", 7, "Custom-1.json")
     assert api.get("/worlds/default/save", headers=auth(P1)).content == blob
@@ -144,9 +157,9 @@ def test_migrates_single_world_server(api, server_env):
     assert len(api.get("/worlds", headers=auth(P1)).json()) == 1
 
 
-def test_migrates_uninitialized_server(api, server_env):
-    legacy_database(server_env, 0, b"")
-    assert api.get("/worlds", headers=auth(P1)).json() == []
+def test_migrates_uninitialized_server(upgraded):
+    with upgraded(0, b"") as api:
+        assert api.get("/worlds", headers=auth(P1)).json() == []
 
 
 def test_old_client_told_to_update(api):
@@ -171,10 +184,11 @@ def test_remove_is_admin_only_and_keeps_versions(api, server_env):
     assert create(api, "Mars").status_code == 201  # the name is free again
 
 
-def test_removed_migrated_world_stays_removed(api, server_env):
-    legacy_database(server_env, 3, SAMPLE)
-    assert api.delete("/worlds/default", headers=auth(ADMIN)).status_code == 200
-    assert api.get("/worlds", headers=auth(P1)).json() == []
+def test_removed_migrated_world_stays_removed(upgraded, server_env):
+    with upgraded(3, SAMPLE) as api:
+        assert api.delete("/worlds/default", headers=auth(ADMIN)).status_code == 200
+    with TestClient(app) as api:
+        assert api.get("/worlds", headers=auth(P1)).json() == []
     assert (server_env / "versions" / "00000003.json").is_file()
 
 

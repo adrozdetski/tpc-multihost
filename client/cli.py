@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -11,7 +12,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 import psutil
@@ -39,7 +40,7 @@ GAME_NAMES = ("planet crafter.exe", "planet crafter.x86_64", "planet crafter")
 
 def cfg():
     if not CONFIG.exists():
-        raise RuntimeError(f"Create {CONFIG}; see README.md")
+        raise RuntimeError("Not set up yet. Ask your server's administrator for an invite, then run: planet-sync join <invite link>")
     if sys.platform != "win32" and CONFIG.stat().st_mode & 0o077:
         CONFIG.chmod(0o600)
         typer.echo(f"Note: {CONFIG} contains your token and was readable by other users; permissions set to 600.", err=True)
@@ -178,16 +179,27 @@ def diagnose_processes():
         typer.echo("No candidate game processes found. Start the game and run this command again.")
 
 
-def rewrite_host(blob: bytes, player_name: str):
-    """Flip player host flags only; all other bytes stay unchanged."""
+def take_host(c, blob: bytes):
+    """Make this PC's player the host of a save."""
+    return rewrite_host(blob, c["player_name"], c.get("steam_id"))
+
+
+def rewrite_host(blob: bytes, player_name: str, steam_id: str | None = None):
+    """Flip player host flags only; all other bytes stay unchanged.
+
+    The player record's id is its Steam ID, which survives a change of Steam
+    name. The name is the fallback, e.g. for configs without a Steam ID.
+    """
     players = player_records(blob)
     if any(not isinstance(obj.get("name"), str) for _, obj in players):
         raise RuntimeError("Unrecognized player record without name")
-    targets = [span for span, obj in players if obj["name"].casefold() == player_name.casefold()]
+    targets = [span for span, obj in players if steam_id and str(obj.get("id")) == steam_id]
+    if not targets:
+        targets = [span for span, obj in players if obj["name"].casefold() == player_name.casefold()]
     if len(targets) != 1:
         names = [obj["name"] for _, obj in players]
         raise RuntimeError(
-            f"Expected exactly one player named {player_name!r}, found {len(targets)}. "
+            f"Expected exactly one player named {player_name!r}{' or with your Steam ID' if steam_id else ''}, found {len(targets)}. "
             f"Parsed player names: {names!r}. No save modified. "
             "Run 'planet-sync inspect-save' to diagnose the selected file."
         )
@@ -218,9 +230,10 @@ def inspect_save(file: str = typer.Argument(None, help="Save filename, e.g. Cust
     blob = path.read_bytes()
     players = player_records(blob)
     typer.echo(f"Save: {path}, name={display_name(blob)!r}, bytes={len(blob)}, player records={len(players)}")
-    typer.echo(f"Configured player_name: {c['player_name']!r}")
+    typer.echo(f"Configured player_name: {c['player_name']!r}, steam_id: {c.get('steam_id')!r}")
     for _, player in players:
-        typer.echo(f"Player name={player.get('name')!r} host={player['host']}")
+        you = "  <- your Steam ID" if c.get("steam_id") and str(player.get("id")) == c["steam_id"] else ""
+        typer.echo(f"Player name={player.get('name')!r} host={player['host']}{you}")
     if not players:
         typer.echo("No player records parsed. Save format may differ; do not attempt host switching.")
 
@@ -454,7 +467,7 @@ def autosave_matches(c, path, blob, pending):
         if other != path and not is_autosave(other.name) and other.stat().st_mtime >= pending["started"] and world_seed(other.read_bytes()) == seed:
             return False
     try:
-        return rewrite_host(blob, c["player_name"]) == blob
+        return take_host(c, blob) == blob
     except RuntimeError:
         return False
 
@@ -521,7 +534,7 @@ def publish_progress(c, client, world, path, pending):
         typer.echo(f"WARNING: {path.name} was not saved during this session, so there is nothing to publish. The shared world stays at version {pending['base']}.", err=True)
         return
     # Validate local host identity before publishing, without changing original.
-    rewrite_host(raw, c["player_name"])
+    take_host(c, raw)
     version = publish(client, world["id"], pending["session"], pending["base"], raw)
     typer.echo(f"Published version {version}.")
     remember_local_file(world["id"], path.name, raw)
@@ -672,7 +685,7 @@ def host_world(c, client, world, worlds):
         if hashlib.sha256(raw).hexdigest() != response.headers["X-Save-SHA256"]:
             raise RuntimeError("Downloaded SHA256 mismatch")
         # Fails if this player has never joined the world, before touching local files.
-        patched = rewrite_host(raw, c["player_name"])
+        patched = take_host(c, raw)
         backup(path)
         atomic_save(path, patched)
         remember_local_file(world["id"], path.name, patched)
@@ -736,7 +749,7 @@ def add_world(c, client, worlds, file=None, name=None):
     blocked[AUTOSAVE] = "the game's autosave, which it overwrites with any world"
     path = choose_local_save(save_directory(c), file, blocked)
     raw = path.read_bytes()
-    rewrite_host(raw, c["player_name"])  # only checks that this player is in the save
+    take_host(c, raw)  # only checks that this player is in the save
     if not is_complete(raw):
         typer.confirm(f"{path.name} does not end like a complete save. Continue anyway?", abort=True)
     if name is None:
@@ -749,6 +762,123 @@ def add_world(c, client, worlds, file=None, name=None):
     world = request(client, "POST", "/worlds", content=raw, params={"name": name, "filename": filename}, headers={"Content-Type": "application/octet-stream"}).json()
     remember_local_file(world["id"], path.name, raw)
     typer.echo(f"Added {printable(world['name'])} as version 1. The local file was not changed.")
+
+
+def steam_config_dirs():
+    if sys.platform == "win32":
+        dirs = []
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+                dirs.append(Path(winreg.QueryValueEx(key, "SteamPath")[0]))
+        except OSError:
+            pass
+        dirs.append(Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Steam")
+    else:
+        dirs = [Path.home() / ".steam/steam", Path.home() / ".local/share/Steam", Path.home() / ".var/app/com.valvesoftware.Steam/.local/share/Steam"]
+    return [d / "config" for d in dirs]
+
+
+def steam_accounts():
+    """[(Steam ID, Steam name)] of accounts that have signed in on this PC, most recent first."""
+    accounts = {}
+    for directory in steam_config_dirs():
+        try:
+            text = (directory / "loginusers.vdf").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for steam_id, body in re.findall(r'"(7656119\d{10})"\s*\{([^{}]*)\}', text):
+            fields = {k.casefold(): v for k, v in re.findall(r'"(\w+)"\s+"([^"]*)"', body)}
+            rank = (fields.get("mostrecent") == "1", int(fields.get("timestamp", "0") or 0))
+            if fields.get("personaname"):
+                accounts[steam_id] = (rank, fields["personaname"])
+    return [(steam_id, name) for steam_id, (_, name) in sorted(accounts.items(), key=lambda item: item[1][0], reverse=True)]
+
+
+def parse_invite(link):
+    match = re.fullmatch(r"(https?://[^/\s]+(?:/[^\s]*?)?)/join/([A-Za-z0-9-]{10,12})/?", link.strip())
+    if not match:
+        raise RuntimeError("That is not an invite link. It looks like https://your-server/join/ABCDE-FGHJK")
+    return match[1], match[2]
+
+
+@app.command()
+def join(
+    link: str = typer.Argument(..., help="The invite link from your server's administrator."),
+    name: str = typer.Option(None, help="Your in-game player name. Omit to use your Steam name."),
+    allow_http: bool = typer.Option(False, "--allow-http", hidden=True, help="For local testing only."),
+):
+    """Set up this PC with an invite: creates your token and config.json."""
+    url, code = parse_invite(link)
+    if urlparse(url).scheme != "https" and not allow_http:
+        raise RuntimeError("The invite link must start with https://")
+    existing = json.loads(CONFIG.read_text(encoding="utf-8")) if CONFIG.exists() else {}
+    if existing.get("token"):
+        typer.confirm(f"This PC is already set up for {existing.get('url')}. Replace that setup?", abort=True)
+    accounts = steam_accounts()
+    steam_id = None
+    if len(accounts) > 1:
+        typer.echo("Steam accounts on this PC:")
+        for number, (_, persona) in enumerate(accounts, 1):
+            typer.echo(f"  {number}) {printable(persona)}")
+        accounts = [accounts[choose("Which one do you play with?", len(accounts))]]
+    if accounts:
+        steam_id, persona = accounts[0]
+        typer.echo(f"Steam account: {printable(persona)}")
+    else:
+        persona = None
+        typer.echo("No Steam account found on this PC; players will be matched by name only.", err=True)
+    if name is None:
+        name = typer.prompt("Your in-game player name", default=persona) if persona else typer.prompt("Your in-game player name")
+    with httpx.Client(base_url=url, timeout=45, follow_redirects=False) as client:
+        result = request(client, "POST", "/join", json={"code": code, "name": name, "steam_id": steam_id, "device": platform.node()}).json()
+    config = {**existing, "url": url, "token": result["token"], "player_name": name, "steam_id": steam_id}
+    config.pop("allow_http_for_local_testing", None)
+    if allow_http:
+        config["allow_http_for_local_testing"] = True
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG.with_name(CONFIG.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    # Readable only by this user from the start: it holds the token.
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+    tmp.replace(CONFIG)
+    typer.echo(f"Joined as {printable(result['player'])}. Run 'planet-sync' to see the shared worlds.")
+
+
+@app.command()
+def invite(
+    player: str = typer.Option(None, help="Add a device for this existing player instead of a new player."),
+    hours: int = typer.Option(24, help="How long the invite can be used."),
+):
+    """Admin-only: create a one-time invite link for a new player or device."""
+    c = cfg()
+    with api(c, admin_secret(c)) as client:
+        result = request(client, "POST", "/admin/invites", json={"player": player, "hours": hours}).json()
+    who = f"another device for {result['player']}" if result["player"] else "a new player"
+    typer.echo(f"Invite for {who}, usable once until {local_time(result['expires'])}:\n\n  planet-sync join {c['url'].rstrip('/')}/join/{result['code']}\n")
+
+
+@app.command()
+def players():
+    """Admin-only: list players and their devices."""
+    c = cfg()
+    with api(c, admin_secret(c)) as client:
+        rows = request(client, "GET", "/admin/players").json()
+    for row in rows:
+        state = f"revoked {local_time(row['revoked'])}" if row["revoked"] else f"{row['devices']} device(s), last seen {local_time(row['last_seen']) if row['last_seen'] else 'never'}"
+        typer.echo(f"  {printable(row['name']):<24} {row['steam_id'] or 'no Steam ID':<18} {state}")
+
+
+@app.command()
+def revoke(name: str):
+    """Admin-only: sign a player out on every device. A new invite for them lets them back in."""
+    c = cfg()
+    secret = admin_secret(c)
+    typer.confirm(f"Revoke all of {name}'s devices?", abort=True)
+    with api(c, secret) as client:
+        request(client, "DELETE", f"/admin/players/{quote(name, safe='')}")
+    typer.echo(f"Revoked {name}.")
 
 
 def admin_secret(c):

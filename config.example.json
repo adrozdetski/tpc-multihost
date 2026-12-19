@@ -1,6 +1,7 @@
 {
   "url": "https://planet.example.com",
   "player_name": "YourExactInGamePlayerName",
+  "steam_id": null,
   "token": "YOUR_INDIVIDUAL_LONG_TOKEN",
   "save_dir": null
 }
